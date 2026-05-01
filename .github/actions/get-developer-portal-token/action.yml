@@ -1,0 +1,75 @@
+name: Get Developer Portal Auth Token
+description: Authenticates with the Milestone Developer Portal and returns an npm auth token and registry URL.
+
+inputs:
+  username:
+    description: Developer Portal username.
+    required: true
+  password:
+    description: Developer Portal password.
+    required: true
+  auth-url:
+    description: Developer Portal auth endpoint.
+    required: false
+    default: https://npm-auth.portal.developer.milestonesys.com
+
+outputs:
+  token:
+    description: The npm auth token returned by the Developer Portal.
+    value: ${{ steps.request.outputs.token }}
+  registry-url:
+    description: The npm registry URL returned by the Developer Portal.
+    value: ${{ steps.request.outputs.registry-url }}
+
+runs:
+  using: composite
+  steps:
+    - id: request
+      shell: bash
+      env:
+        DEV_PORTAL_USERNAME: ${{ inputs.username }}
+        DEV_PORTAL_PASSWORD: ${{ inputs.password }}
+        AUTH_URL: ${{ inputs.auth-url }}
+      run: |
+        set -o pipefail
+
+        if [ -z "$DEV_PORTAL_USERNAME" ] || [ -z "$DEV_PORTAL_PASSWORD" ]; then
+          echo "::error::Username or password is empty. Check that the secrets are configured and passed into the action."
+          exit 1
+        fi
+
+        PAYLOAD=$(jq -n \
+          --arg user "$DEV_PORTAL_USERNAME" \
+          --arg pass "$DEV_PORTAL_PASSWORD" \
+          '{username: $user, password: $pass}')
+        RESPONSE_FILE=$(mktemp)
+
+        HTTP_STATUS=$(curl -sS \
+          -o "$RESPONSE_FILE" \
+          -w "%{http_code}" \
+          -X POST "$AUTH_URL" \
+          -H "Content-Type: application/json" \
+          -d "$PAYLOAD")
+
+        TOKEN=$(jq -r '.token // empty' "$RESPONSE_FILE")
+        if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+          ERROR_MESSAGE=$(jq -r '.message // .error // empty' "$RESPONSE_FILE")
+          echo "::error::Failed to get Developer Portal auth token (HTTP $HTTP_STATUS)"
+          if [ -n "$ERROR_MESSAGE" ]; then
+            echo "::error::$ERROR_MESSAGE"
+          fi
+          rm -f "$RESPONSE_FILE"
+          exit 1
+        fi
+
+        REGISTRY_URL=$(jq -r '.registryUrl' "$RESPONSE_FILE")
+        if [ -z "$REGISTRY_URL" ] || [ "$REGISTRY_URL" = "null" ]; then
+          echo "::error::Failed to get Developer Portal registry URL (HTTP $HTTP_STATUS)"
+          rm -f "$RESPONSE_FILE"
+          exit 1
+        fi
+
+        rm -f "$RESPONSE_FILE"
+        echo "::add-mask::$TOKEN"
+        echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+        echo "registry-url=$REGISTRY_URL" >> "$GITHUB_OUTPUT"

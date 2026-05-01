@@ -1,0 +1,71 @@
+name: Publish npm tarball to Milestone Nexus
+description: Publishes a pre-built .tgz tarball to a Milestone Nexus npm registry. The caller is responsible for producing the tarball (build, version, npm pack).
+
+inputs:
+  tarball:
+    description: Absolute or workspace-relative path to the .tgz file produced by `npm pack`.
+    required: true
+  registry-url:
+    description: Nexus npm registry URL. Must end with a trailing slash.
+    required: false
+    default: https://nexus.milestone.dev/repository/staging-frontend-npm/
+  auth-base64:
+    description: Base64-encoded "user:password" string used as the `_auth` value for the registry. Pass via a secret.
+    required: true
+  dry-run:
+    description: If 'true', runs `npm publish --dry-run` instead of publishing.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - id: publish
+      shell: bash
+      env:
+        TARBALL: ${{ inputs.tarball }}
+        REGISTRY_URL: ${{ inputs.registry-url }}
+        AUTH_BASE64: ${{ inputs.auth-base64 }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$AUTH_BASE64" ]; then
+          echo "::error::Input 'auth-base64' is empty. Pass the Nexus auth secret to this action."
+          exit 1
+        fi
+        if [ ! -f "$TARBALL" ]; then
+          echo "::error::Tarball not found at: $TARBALL"
+          exit 1
+        fi
+        case "$REGISTRY_URL" in
+          */) ;;
+          *)
+            echo "::error::registry-url must end with a trailing slash. Got: $REGISTRY_URL"
+            exit 1
+            ;;
+        esac
+
+        # Mask the auth value so it cannot leak via debug logs.
+        echo "::add-mask::$AUTH_BASE64"
+
+        # Use an isolated npmrc so we don't pollute the runner's global npm config.
+        NPMRC=$(mktemp)
+        export NPM_CONFIG_USERCONFIG="$NPMRC"
+        trap 'rm -f "$NPMRC"' EXIT
+
+        # Strip protocol from the registry URL to build the `_auth` config key.
+        REGISTRY_HOST_PATH="${REGISTRY_URL#https:}"
+        REGISTRY_HOST_PATH="${REGISTRY_HOST_PATH#http:}"
+
+        npm config set registry="$REGISTRY_URL"
+        npm config set "${REGISTRY_HOST_PATH}:_auth=${AUTH_BASE64}"
+
+        DRY_FLAG=""
+        if [ "$DRY_RUN" = "true" ]; then
+          DRY_FLAG="--dry-run"
+          echo "Running in dry-run mode."
+        fi
+
+        echo "Publishing $TARBALL to $REGISTRY_URL"
+        npm publish "$TARBALL" --no-git-checks --registry "$REGISTRY_URL" $DRY_FLAG

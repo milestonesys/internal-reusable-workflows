@@ -1,0 +1,124 @@
+name: Publish npm tarball to Milestone Developer Portal
+description: Authenticates with the Milestone Developer Portal and publishes a pre-built .tgz tarball to its scoped npm registry. The caller is responsible for producing the tarball (build, version, npm pack).
+
+inputs:
+  tarball:
+    description: Absolute or workspace-relative path to the .tgz file produced by `npm pack`.
+    required: true
+  username:
+    description: Developer Portal username. Pass via a secret.
+    required: true
+  password:
+    description: Developer Portal password. Pass via a secret.
+    required: true
+  auth-url:
+    description: Developer Portal auth endpoint.
+    required: false
+    default: https://npm-auth.portal.developer.milestonesys.com
+  scope:
+    description: npm scope to associate with the Developer Portal registry (e.g. '@milestone'). The package being published must be under this scope.
+    required: false
+    default: '@milestone'
+  dry-run:
+    description: If 'true', runs `npm publish --dry-run` instead of publishing.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    # Token fetch is inlined (rather than composing the sibling
+    # get-developer-portal-token action) to avoid relative-path coupling when
+    # this action is invoked from another repo via a local checkout.
+    - id: get-token
+      shell: bash
+      env:
+        DEV_PORTAL_USERNAME: ${{ inputs.username }}
+        DEV_PORTAL_PASSWORD: ${{ inputs.password }}
+        AUTH_URL: ${{ inputs.auth-url }}
+      run: |
+        set -o pipefail
+
+        if [ -z "$DEV_PORTAL_USERNAME" ] || [ -z "$DEV_PORTAL_PASSWORD" ]; then
+          echo "::error::Username or password is empty. Check that the secrets are configured and passed into the action."
+          exit 1
+        fi
+
+        PAYLOAD=$(jq -n \
+          --arg user "$DEV_PORTAL_USERNAME" \
+          --arg pass "$DEV_PORTAL_PASSWORD" \
+          '{username: $user, password: $pass}')
+        RESPONSE_FILE=$(mktemp)
+
+        HTTP_STATUS=$(curl -sS \
+          -o "$RESPONSE_FILE" \
+          -w "%{http_code}" \
+          -X POST "$AUTH_URL" \
+          -H "Content-Type: application/json" \
+          -d "$PAYLOAD")
+
+        TOKEN=$(jq -r '.token // empty' "$RESPONSE_FILE")
+        if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+          ERROR_MESSAGE=$(jq -r '.message // .error // empty' "$RESPONSE_FILE")
+          echo "::error::Failed to get Developer Portal auth token (HTTP $HTTP_STATUS)"
+          if [ -n "$ERROR_MESSAGE" ]; then
+            echo "::error::$ERROR_MESSAGE"
+          fi
+          rm -f "$RESPONSE_FILE"
+          exit 1
+        fi
+
+        REGISTRY_URL=$(jq -r '.registryUrl' "$RESPONSE_FILE")
+        if [ -z "$REGISTRY_URL" ] || [ "$REGISTRY_URL" = "null" ]; then
+          echo "::error::Failed to get Developer Portal registry URL (HTTP $HTTP_STATUS)"
+          rm -f "$RESPONSE_FILE"
+          exit 1
+        fi
+
+        rm -f "$RESPONSE_FILE"
+        echo "::add-mask::$TOKEN"
+        echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+        echo "registry-url=$REGISTRY_URL" >> "$GITHUB_OUTPUT"
+
+    - id: publish
+      shell: bash
+      env:
+        TARBALL: ${{ inputs.tarball }}
+        TOKEN: ${{ steps.get-token.outputs.token }}
+        REGISTRY_URL: ${{ steps.get-token.outputs.registry-url }}
+        SCOPE: ${{ inputs.scope }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+
+        if [ ! -f "$TARBALL" ]; then
+          echo "::error::Tarball not found at: $TARBALL"
+          exit 1
+        fi
+        case "$SCOPE" in
+          @*) ;;
+          *)
+            echo "::error::scope must start with '@'. Got: $SCOPE"
+            exit 1
+            ;;
+        esac
+
+        # Use an isolated npmrc so we don't pollute the runner's global npm config.
+        NPMRC=$(mktemp)
+        export NPM_CONFIG_USERCONFIG="$NPMRC"
+        trap 'rm -f "$NPMRC"' EXIT
+
+        REGISTRY_HOST_PATH="${REGISTRY_URL#https:}"
+        REGISTRY_HOST_PATH="${REGISTRY_HOST_PATH#http:}"
+
+        npm config set "${SCOPE}:registry=$REGISTRY_URL"
+        npm config set "${REGISTRY_HOST_PATH}:_authToken=$TOKEN"
+
+        DRY_FLAG=""
+        if [ "$DRY_RUN" = "true" ]; then
+          DRY_FLAG="--dry-run"
+          echo "Running in dry-run mode."
+        fi
+
+        echo "Publishing $TARBALL to Developer Portal registry ($REGISTRY_URL) under scope $SCOPE"
+        npm publish "$TARBALL" --no-git-checks $DRY_FLAG

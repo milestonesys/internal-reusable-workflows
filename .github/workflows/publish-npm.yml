@@ -1,0 +1,213 @@
+name: Publish npm tarball
+
+# Reusable workflow that publishes a pre-built npm tarball to Milestone Nexus
+# and/or the Milestone Developer Portal.
+#
+# The CALLER is responsible for:
+#   - checkout, install, build, version bump, tests
+#   - running `npm pack`
+#   - uploading the resulting .tgz as a workflow artifact
+#
+# This workflow is responsible for:
+#   - downloading that artifact
+#   - configuring the registry and authenticating
+#   - running `npm publish` against each enabled target
+#
+# The two targets run as independent jobs in parallel; a failure in one does
+# not block the other.
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Name of the workflow artifact (uploaded by the caller) containing exactly one .tgz file.
+        required: true
+        type: string
+      publish-nexus:
+        description: Publish to Milestone Nexus.
+        required: false
+        type: boolean
+        default: true
+      publish-developer-portal:
+        description: Publish to the Milestone Developer Portal npm registry.
+        required: false
+        type: boolean
+        default: true
+      nexus-registry-url:
+        description: Override for the Nexus npm registry URL (must end with a trailing slash).
+        required: false
+        type: string
+        default: https://nexus.milestone.dev/repository/staging-frontend-npm/
+      nexus-runs-on:
+        description: Runner label for the Nexus publish job. Nexus typically requires the internal runner.
+        required: false
+        type: string
+        default: gha-runner-scale-set-linux
+      developer-portal-runs-on:
+        description: Runner label for the Developer Portal publish job.
+        required: false
+        type: string
+        default: ubuntu-latest
+      developer-portal-auth-url:
+        description: Override for the Developer Portal auth endpoint.
+        required: false
+        type: string
+        default: https://npm-auth.portal.developer.milestonesys.com
+      developer-portal-scope:
+        description: npm scope to associate with the Developer Portal registry. The package must be published under this scope.
+        required: false
+        type: string
+        default: '@milestone'
+      dry-run:
+        description: If true, runs `npm publish --dry-run` against each enabled target.
+        required: false
+        type: boolean
+        default: false
+      reusable-workflows-ref:
+        description: |
+          Git ref of milestone-systems-as/reusable_workflows to check out for the composite actions.
+          Leave empty to pin to the same commit as this reusable workflow (recommended).
+        required: false
+        type: string
+        default: ''
+
+    secrets:
+      nexus-auth-base64:
+        description: Base64-encoded "user:password" for Nexus. Required when publish-nexus is true.
+        required: false
+      developer-portal-username:
+        description: Developer Portal username. Required when publish-developer-portal is true.
+        required: false
+      developer-portal-password:
+        description: Developer Portal password. Required when publish-developer-portal is true.
+        required: false
+
+jobs:
+  nexus:
+    if: ${{ inputs.publish-nexus }}
+    runs-on: ${{ inputs.nexus-runs-on }}
+    steps:
+      - name: Validate secrets
+        env:
+          AUTH_BASE64: ${{ secrets.nexus-auth-base64 }}
+        run: |
+          if [ -z "$AUTH_BASE64" ]; then
+            echo "::error::Secret 'nexus-auth-base64' is required when publish-nexus is true."
+            exit 1
+          fi
+
+      - name: Resolve reusable_workflows ref
+        id: ref
+        env:
+          INPUT_REF: ${{ inputs.reusable-workflows-ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          if [ -n "$INPUT_REF" ]; then
+            echo "ref=$INPUT_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout reusable workflows
+        uses: actions/checkout@v4
+        with:
+          repository: milestone-systems-as/reusable_workflows
+          ref: ${{ steps.ref.outputs.ref }}
+          path: __reusable_workflows
+
+      - name: Download package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: __artifact
+
+      - name: Locate tarball
+        id: tarball
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=("$GITHUB_WORKSPACE"/__artifact/*.tgz)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::No .tgz found in artifact '${{ inputs.artifact-name }}'."
+            exit 1
+          fi
+          if [ "${#FILES[@]}" -gt 1 ]; then
+            echo "::error::Expected exactly one .tgz in artifact '${{ inputs.artifact-name }}', found ${#FILES[@]}."
+            printf '%s\n' "${FILES[@]}"
+            exit 1
+          fi
+          echo "path=${FILES[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Nexus
+        uses: ./__reusable_workflows/.github/actions/publish-nexus
+        with:
+          tarball: ${{ steps.tarball.outputs.path }}
+          registry-url: ${{ inputs.nexus-registry-url }}
+          auth-base64: ${{ secrets.nexus-auth-base64 }}
+          dry-run: ${{ inputs.dry-run }}
+
+  developer-portal:
+    if: ${{ inputs.publish-developer-portal }}
+    runs-on: ${{ inputs.developer-portal-runs-on }}
+    steps:
+      - name: Validate secrets
+        env:
+          USERNAME: ${{ secrets.developer-portal-username }}
+          PASSWORD: ${{ secrets.developer-portal-password }}
+        run: |
+          if [ -z "$USERNAME" ] || [ -z "$PASSWORD" ]; then
+            echo "::error::Secrets 'developer-portal-username' and 'developer-portal-password' are required when publish-developer-portal is true."
+            exit 1
+          fi
+
+      - name: Resolve reusable_workflows ref
+        id: ref
+        env:
+          INPUT_REF: ${{ inputs.reusable-workflows-ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          if [ -n "$INPUT_REF" ]; then
+            echo "ref=$INPUT_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout reusable workflows
+        uses: actions/checkout@v4
+        with:
+          repository: milestone-systems-as/reusable_workflows
+          ref: ${{ steps.ref.outputs.ref }}
+          path: __reusable_workflows
+
+      - name: Download package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: __artifact
+
+      - name: Locate tarball
+        id: tarball
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=("$GITHUB_WORKSPACE"/__artifact/*.tgz)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::No .tgz found in artifact '${{ inputs.artifact-name }}'."
+            exit 1
+          fi
+          if [ "${#FILES[@]}" -gt 1 ]; then
+            echo "::error::Expected exactly one .tgz in artifact '${{ inputs.artifact-name }}', found ${#FILES[@]}."
+            printf '%s\n' "${FILES[@]}"
+            exit 1
+          fi
+          echo "path=${FILES[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Developer Portal
+        uses: ./__reusable_workflows/.github/actions/publish-developer-portal
+        with:
+          tarball: ${{ steps.tarball.outputs.path }}
+          username: ${{ secrets.developer-portal-username }}
+          password: ${{ secrets.developer-portal-password }}
+          auth-url: ${{ inputs.developer-portal-auth-url }}
+          scope: ${{ inputs.developer-portal-scope }}
+          dry-run: ${{ inputs.dry-run }}
